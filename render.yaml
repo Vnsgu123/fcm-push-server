@@ -6,6 +6,9 @@ services:
     rootDir: push-server
     buildCommand: npm install
     startCommand: npm start
+    healthCheckPath: /health
     envVars:
       - key: FIREBASE_SERVICE_ACCOUNT_JSON
         sync: false
+      - key: PUSH_API_KEY
+        generateValue: true
