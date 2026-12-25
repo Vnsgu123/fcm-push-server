@@ -1,54 +1,47 @@
-import { mountNotify } from './notify.js';
 import express from 'express';
-import { timingSafeEqual } from 'node:crypto';
+import { databaseId, dispatch, validId } from './notify.js';
 
-export function createServer({ messaging, apiKey, auth, delivery }) {
+export function createServer({ messaging, auth, db }) {
   const app = express();
   app.disable('x-powered-by');
-  const secret = apiKey?.length >= 32 ? Buffer.from('Bearer ' + apiKey) : null;
-
+  const pushConfigured = Boolean(auth && messaging && db);
   app.get(['/', '/health'], (req, res) => {
-    res.json({ status: 'ok', pushConfigured: Boolean(secret && messaging), notifyEnabled: Boolean(auth && delivery) });
+    res.json({ ok: true, service: 'jogai-push-webhook', status: 'ok', databaseId, pushConfigured });
   });
 
-  function authorize(req, res, next) {
-    if (!secret) return res.status(503).json({ error: 'Sending disabled' });
-    const supplied = Buffer.from(req.get('authorization') || '');
-    if (supplied.length !== secret.length || !timingSafeEqual(supplied, secret)) {
-      return res.status(401).json({ error: 'Unauthorized' });
+  async function authenticate(req, res, next) {
+    const token = /^Bearer (\S+)$/i.exec(req.get('authorization') || '')?.[1];
+    if (!token) return res.status(401).json({ error: 'Firebase ID token required' });
+    if (!pushConfigured) return res.status(503).json({ error: 'Firebase unavailable' });
+    try {
+      const user = await auth.verifyIdToken(token);
+      if (!validId(user.uid)) return res.sendStatus(401);
+      res.locals.uid = user.uid;
+    } catch {
+      return res.status(401).json({ error: 'Invalid Firebase ID token' });
     }
-    if (!messaging) return res.status(503).json({ error: 'Firebase not configured' });
     next();
   }
 
-  mountNotify(app, express.json({ limit: '8kb', inflate: false }), { auth, delivery });
-
-  app.post('/send', authorize, express.json({ limit: '8kb', inflate: false }), async (req, res) => {
-    const { token, title, body } = req.body || {};
-    if (![token, title, body].every(value => typeof value === 'string' && value.trim())) {
-      return res.status(400).json({ error: 'Expected nonempty token, title and body strings' });
+  app.post(['/send', '/notify'], authenticate, express.json({ limit: '64kb', inflate: false }), async (req, res) => {
+    const raw = req.body?.notifIds ?? [req.body?.notifId];
+    if (!Array.isArray(raw) || !raw.length || !raw.every(validId)) {
+      return res.status(400).json({ error: 'Provide notification document IDs' });
     }
-    const notification = { title, body };
-    if (Buffer.byteLength(JSON.stringify({ notification })) > 4096) {
-      return res.status(413).json({ error: 'Notification too large' });
-    }
+    const ids = [...new Set(raw)];
+    if (ids.length > 25) return res.status(400).json({ error: 'Maximum 25 unique IDs' });
     try {
-      const messageId = await messaging.send({ token, notification });
-      res.json({ messageId });
-    } catch (error) {
-      if (error.code === 'messaging/registration-token-not-registered') {
-        return res.status(410).json({ error: 'Device token no longer registered' });
-      }
-      if (['messaging/invalid-argument', 'messaging/invalid-registration-token'].includes(error.code)) {
-        return res.status(400).json({ error: 'Invalid notification or device token' });
-      }
-      res.status(502).json({ error: 'FCM request failed' });
+      const result = await dispatch(db, messaging, res.locals.uid, ids);
+      if (!result) return res.status(403).json({ error: 'Inactive or unauthorized user' });
+      res.json(result);
+    } catch (err) {
+      console.error('Dispatch failed', String(err.code || 'unknown').slice(0, 64));
+      res.status(500).json({ error: 'Internal push dispatch error' });
     }
   });
-
   app.use((err, req, res, next) => {
     const status = [400, 413, 415].includes(err.status) ? err.status : 500;
-    res.status(status).json({ error: status === 500 ? 'Internal error' : 'Invalid request body' });
+    res.status(status).json({ error: 'Invalid request' });
   });
   return app;
 }

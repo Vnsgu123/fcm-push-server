@@ -2,48 +2,47 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from './server.js';
 
-const key = 'x'.repeat(32);
-const payload = { token: 'sample', title: 'Test', body: 'Hello' };
-
-async function fixture(t, messaging, apiKey = key) {
-  const server = createServer({ messaging, apiKey }).listen(0, '127.0.0.1');
+async function fixture(t) {
+  const auth = { verifyIdToken: token => {
+    if (token !== 'signed') throw Error();
+    return { uid: 'alice' };
+  }};
+  const records = { 'users/alice': { active: true }, 'staff/alice': { active: true } };
+  const db = { doc: path => ({ get: () => ({ data: () => records[path], exists: !!records[path] }) }) };
+  const server = createServer({ db, auth, messaging: {} }).listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   t.after(() => server.close());
   const url = 'http://127.0.0.1:' + server.address().port;
-  return {
-    health: async () => (await fetch(url + '/health')).json(),
-    send: (data = payload, secret = key) => fetch(url + '/send', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + secret, 'Content-Type': 'application/json' },
-      body: JSON.stringify(data)
-    })
-  };
+  const post = (body, token = 'signed', route = '/send') => fetch(url + route, {
+    method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json; charset=UTF-8' },
+    body: JSON.stringify(body)
+  });
+  return { records, post };
 }
 
-test('placeholder mode keeps health available and disables delivery', async t => {
-  const api = await fixture(t, null);
-  assert.deepEqual(await api.health(), { status: 'ok', pushConfigured: false, notifyEnabled: false });
-  assert.equal((await api.send()).status, 503);
+test('both routes verify ID tokens and deduplicate IDs', async t => {
+  const { post } = await fixture(t);
+  for (const route of ['/send', '/notify']) {
+    const body = { notifIds: ['x','x'] };
+    assert.equal((await post(body, 'bad', route)).status, 401);
+    assert.deepEqual(await (await post(body, 'signed', route)).json(),
+      { ok: true, results: [{ notifId: 'x', skipped: true, reason: 'not_found' }] });
+  }
 });
 
-test('missing secret disables delivery', async t => {
-  const api = await fixture(t, {}, '');
-  assert.equal((await api.send()).status, 503);
+test('reject invalid paths, direct payloads and oversized batches', async t => {
+  const { post } = await fixture(t);
+  for (const body of [{ token: 'override' }, { notifIds: ['a/b/c'] }, { notifIds: [] },
+    { notifIds: Array.from({ length: 26 }, (_, i) => String(i)) }]) {
+    assert.equal((await post(body)).status, 400);
+  }
 });
 
-test('only authorized, valid requests reach Firebase', async t => {
-  const sent = [];
-  const api = await fixture(t, { send: async msg => { sent.push(msg); return 'test-id'; } });
-  assert.equal((await api.send(payload, 'y'.repeat(32))).status, 401);
-  assert.equal((await api.send({})).status, 400);
-  assert.equal((await api.send({ ...payload, body: 'x'.repeat(9000) })).status, 413);
-  assert.deepEqual(await (await api.send()).json(), { messageId: 'test-id' });
-  assert.deepEqual(sent, [{ token: 'sample', notification: { title: 'Test', body: 'Hello' } }]);
-});
-
-test('provider errors do not expose credentials', async t => {
-  const api = await fixture(t, { send: async () => { throw Error('sensitive'); } });
-  const res = await api.send();
-  assert.equal(res.status, 502);
-  assert.doesNotMatch(await res.text(), /sensitive/);
+test('require active user and staff records', async t => {
+  const { records, post } = await fixture(t);
+  records['users/alice'].deleted = true;
+  assert.equal((await post({ notifId: 'x' })).status, 403);
+  records['users/alice'].deleted = false;
+  records['staff/alice'].active = false;
+  assert.equal((await post({ notifId: 'x' })).status, 403);
 });

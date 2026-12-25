@@ -1,79 +1,118 @@
-export const databaseId = 'ai-studio-android-jogaient-4347065c-eb56-4777-9481-9f67ad97685d';
+export const databaseId = "ai-studio-android-jogaient-4347065c-eb56-4777-9481-9f67ad97685d";
 
-function validId(value) {
-  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
+export function validId(id) {
+  return typeof id === "string" && !!id.trim() && !id.includes("/") &&
+    id !== "." && id !== ".." && !/^__.*__$/.test(id) && Buffer.byteLength(id) <= 1500;
 }
 
-export function mountNotify(app, parse, { auth, delivery }) {
-  async function authenticate(req, res, next) {
-    const token = /^Bearer ([^\s]+)$/i.exec(req.get('authorization') || '')?.[1];
-    if (!token) return res.status(401).json({ error: 'Firebase ID token required' });
-    if (!auth) return res.status(503).json({ error: 'Authentication unavailable' });
-    try {
-      const user = await auth.verifyIdToken(token, true);
-      if (!user.uid) return res.sendStatus(401);
-      res.locals.uid = user.uid;
-    } catch (error) {
-      if (['auth/internal-error', 'auth/insufficient-permission', 'app/network-error'].includes(error.code)) {
-        return res.status(503).json({ error: 'Authentication unavailable' });
+async function getTokensForUsers(db, uids) {
+  const uniqueUids = [...new Set(uids.filter(Boolean))];
+  const refs = [];
+  for (const uid of uniqueUids) {
+    const snap = await db.collection(`users/${uid}/fcmTokens`).get();
+    snap.forEach((doc) => {
+      const token = doc.data()?.token;
+      if (typeof token === "string" && token.length >= 20 && token.length <= 4096) {
+        refs.push({ token, ref: doc.ref, updateTime: doc.updateTime });
       }
-      return res.status(401).json({ error: 'Invalid Firebase ID token' });
-    }
-    next();
+    });
+  }
+  return refs;
+}
+
+async function getActiveAdminUids(db) {
+  const snap = await db
+    .collection("users")
+    .where("role", "==", "admin")
+    .where("active", "==", true)
+    .get();
+  return snap.docs
+    .filter((doc) => doc.data()?.deleted !== true)
+    .map((doc) => doc.id);
+}
+
+async function isCallerAuthorizedForNotification(db, callerUid, callerRole, notif) {
+  if (callerRole === "admin" && notif.type === "assigned") {
+    return true;
+  }
+  if (notif.type === "status_change" && notif.recipientRole === "admin" && validId(notif.orderId)) {
+    if (callerRole === "admin") return true;
+    const orderSnap = await db.doc(`orders/${notif.orderId}`).get();
+    if (!orderSnap.exists) return false;
+    const order = orderSnap.data() || {};
+    const assignedUids = Array.isArray(order.assignedUids) ? order.assignedUids : [];
+    return order.assignedTo === callerUid || assignedUids.includes(callerUid);
+  }
+  return false;
+}
+
+async function dispatchSingleNotification(db, messaging, notifId, callerUid, callerRole) {
+  const notifSnap = await db.doc(`notifications/${notifId}`).get();
+  if (!notifSnap.exists) {
+    return { notifId, skipped: true, reason: "not_found" };
+  }
+  const notif = notifSnap.data() || {};
+  const allowed = await isCallerAuthorizedForNotification(db, callerUid, callerRole, notif);
+  if (!allowed) {
+    return { notifId, skipped: true, reason: "forbidden" };
   }
 
-  app.post('/notify', authenticate, parse, async (req, res) => {
-    const ids = req.body?.notifIds;
-    if (!Array.isArray(ids) || Object.keys(req.body).length !== 1 ||
-        !ids.length || ids.length > 20 || !ids.every(validId) || new Set(ids).size !== ids.length) {
-      return res.status(400).json({ error: 'Provide 1 to 20 unique notification IDs' });
-    }
-    if (!delivery) return res.status(503).json({ error: 'Notification delivery disabled' });
-    try {
-      const result = await delivery(res.locals.uid, ids);
-      if (!result) return res.status(403).json({ error: 'Notification unavailable' });
-      res.json(result);
-    } catch {
-      res.status(502).json({ error: 'Notification service unavailable' });
-    }
-  });
+  let recipientUids = notif.type === "status_change"
+    ? await getActiveAdminUids(db)
+    : [notif.recipientUid];
+  recipientUids = recipientUids.filter(uid => validId(uid) && uid !== callerUid);
+  if (recipientUids.length === 0) {
+    return { notifId, sent: 0, reason: "no_recipients" };
+  }
+
+  const tokenEntries = await getTokensForUsers(db, recipientUids);
+  if (tokenEntries.length === 0) {
+    return { notifId, sent: 0, reason: "no_tokens" };
+  }
+
+  const payloadData = {
+    notifId: String(notifId),
+    title: String(notif.title || "Jogai Enterprise"),
+    message: String(notif.message || ""),
+    orderId: String(notif.orderId || ""),
+    orderNo: String(notif.orderNo || 0),
+    type: String(notif.type || "assigned"),
+  };
+
+  const tokens = [...new Set(tokenEntries.map(e => e.token))];
+  const result = { notifId, sent: 0, failed: 0, cleaned: 0 };
+  for (let i = 0; i < tokens.length; i += 500) {
+    const batch = tokens.slice(i, i + 500);
+    const response = await messaging.sendEachForMulticast({
+      tokens: batch,
+      data: payloadData,
+      android: { priority: "high", ttl: 86400 * 1000 },
+    });
+    result.sent += response.successCount;
+    result.failed += response.failureCount;
+    const invalid = new Set();
+    response.responses.forEach((r, index) => {
+      if (["messaging/registration-token-not-registered", "messaging/invalid-registration-token"].includes(r.error?.code)) {
+        invalid.add(batch[index]);
+      }
+    });
+    const deletes = tokenEntries.filter(e => invalid.has(e.token))
+      .map(e => e.ref.delete({ lastUpdateTime: e.updateTime }));
+    const removed = await Promise.allSettled(deletes);
+    result.cleaned += removed.filter(r => r.status === "fulfilled").length;
+  }
+  return result;
 }
 
-// Optional adapter for trusted backend-issued jobs only. Client writes to
-// either collection would invalidate the authorization checks below.
-export function outboxDelivery(db, messaging) {
-  return async (uid, ids) => {
-    const jobs = await db.runTransaction(async tx => {
-      const docs = await tx.getAll(...ids.map(id => db.collection('pushOutbox').doc(id)));
-      const pending = [];
-      for (const doc of docs) {
-        const job = doc.data();
-        if (!job || job.senderUid !== uid) return null;
-        if (job.state === 'sent') continue;
-        if (job.state !== 'pending' || !validId(job.recipientUid) ||
-            ![job.title, job.body].every(v => typeof v === 'string' && v.trim())) return null;
-        const target = await tx.get(db.collection('pushRecipients').doc(job.recipientUid));
-        const token = target.data()?.fcmToken;
-        if (typeof token !== 'string' || !token.trim()) return null;
-        pending.push({ ref: doc.ref, message: {
-          token, notification: { title: job.title, body: job.body }, data: { notifId: doc.id }
-        } });
-      }
-      // Claim before sending. Firestore can retry the transaction callback.
-      for (const { ref } of pending) tx.update(ref, { state: 'sending' });
-      return pending;
-    });
-    if (!jobs) return null;
-    const results = await Promise.allSettled(jobs.map(async ({ ref, message }) => {
-      try {
-        await messaging.send(message);
-      } catch (err) {
-        await ref.update({ state: 'failed' });
-        throw err;
-      }
-      await ref.update({ state: 'sent' });
-    }));
-    const failed = results.filter(r => r.status === 'rejected').length;
-    return { sent: jobs.length - failed, failed, skipped: ids.length - jobs.length };
-  };
+export async function dispatch(db, messaging, uid, ids) {
+  const [user, staff] = await Promise.all([
+    db.doc("users/" + uid).get(), db.doc("staff/" + uid).get()
+  ]);
+  const active = doc => doc.data()?.active === true && doc.data()?.deleted !== true;
+  if (!active(user) || !active(staff)) return null;
+  const results = [];
+  for (const id of ids) {
+    results.push(await dispatchSingleNotification(db, messaging, id, uid, user.data().role));
+  }
+  return { ok: true, results };
 }
