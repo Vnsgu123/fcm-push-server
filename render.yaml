@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: fcm-push-server
+    runtime: node
+    plan: free
+    rootDir: push-server
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
