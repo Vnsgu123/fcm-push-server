@@ -22,7 +22,7 @@ async function fixture(t, messaging, apiKey = key) {
 
 test('placeholder mode keeps health available and disables delivery', async t => {
   const api = await fixture(t, null);
-  assert.deepEqual(await api.health(), { status: 'ok', pushConfigured: false });
+  assert.deepEqual(await api.health(), { status: 'ok', pushConfigured: false, notifyEnabled: false });
   assert.equal((await api.send()).status, 503);
 });
 

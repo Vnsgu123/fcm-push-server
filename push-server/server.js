@@ -1,13 +1,14 @@
+import { mountNotify } from './notify.js';
 import express from 'express';
 import { timingSafeEqual } from 'node:crypto';
 
-export function createServer({ messaging, apiKey }) {
+export function createServer({ messaging, apiKey, auth, delivery }) {
   const app = express();
   app.disable('x-powered-by');
   const secret = apiKey?.length >= 32 ? Buffer.from('Bearer ' + apiKey) : null;
 
   app.get(['/', '/health'], (req, res) => {
-    res.json({ status: 'ok', pushConfigured: Boolean(secret && messaging) });
+    res.json({ status: 'ok', pushConfigured: Boolean(secret && messaging), notifyEnabled: Boolean(auth && delivery) });
   });
 
   function authorize(req, res, next) {
@@ -19,6 +20,8 @@ export function createServer({ messaging, apiKey }) {
     if (!messaging) return res.status(503).json({ error: 'Firebase not configured' });
     next();
   }
+
+  mountNotify(app, express.json({ limit: '8kb', inflate: false }), { auth, delivery });
 
   app.post('/send', authorize, express.json({ limit: '8kb', inflate: false }), async (req, res) => {
     const { token, title, body } = req.body || {};
